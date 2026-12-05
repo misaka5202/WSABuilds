@@ -475,17 +475,17 @@ jobs:
       wsa_ver: ${{ inputs.wsa_ver }}
     secrets: inherit
 
-  build_x64_kernelsu_gapps_remove_amazon_redfin:
-    name: Build for x64 as Redfin with KernelSU, GApps and No Amazon Appstore
+  build_x64_kernelsu_no_gapps_remove_amazon_redfin:
+    name: Build for x64 as Redfin with KernelSU, No GApps and No Amazon Appstore
     if: inputs.release_type == 'WIF'
     permissions: write-all
     needs: [check, check-and-create-tag]
-    uses: ./.github/workflows/build_old.yml
+    uses: ./.github/workflows/build.yml
     with:
       arch: x64
       root: kernelsu
-      gapps: --install-gapps
-      gappsver: MindTheGapps
+      gapps: ""
+      gappsver: none
       amazonflag: --remove-amazon
       magiskver: stable
       devicemodel: redfin
@@ -619,17 +619,17 @@ jobs:
       wsa_ver: ${{ inputs.wsa_ver }}
     secrets: inherit
 
-  build_arm64_kernelsu_gapps_remove_amazon_redfin:
-    name: Build for arm64 as Redfin with KernelSU, GApps and No Amazon Appstore
+  build_arm64_kernelsu_no_gapps_remove_amazon_redfin:
+    name: Build for arm64 as Redfin with KernelSU, No GApps and No Amazon Appstore
     if: inputs.release_type == 'WIF'
     permissions: write-all
     needs: [check, check-and-create-tag]
-    uses: ./.github/workflows/build_arm64_old.yml
+    uses: ./.github/workflows/buildarm64.yml
     with:
       arch: arm64
       root: kernelsu
-      gapps: --install-gapps
-      gappsver: MindTheGapps
+      gapps: ""
+      gappsver: none
       amazonflag: --remove-amazon
       magiskver: stable
       devicemodel: redfin
@@ -763,17 +763,17 @@ jobs:
       wsa_ver: ${{ inputs.wsa_ver }}
     secrets: inherit
 
-  build_x64_kernelsu_gapps_remove_amazon_redfin_retail:
-    name: Build for x64 as Redfin with KernelSU, GApps and No Amazon Appstore
+  build_x64_kernelsu_no_gapps_remove_amazon_redfin_retail:
+    name: Build for x64 as Redfin with KernelSU, No GApps and No Amazon Appstore
     if: inputs.release_type == 'retail'
     permissions: write-all
     needs: [check, check-and-create-tag]
-    uses: ./.github/workflows/build_old.yml
+    uses: ./.github/workflows/build.yml
     with:
       arch: x64
       root: kernelsu
-      gapps: --install-gapps
-      gappsver: MindTheGapps
+      gapps: ""
+      gappsver: none
       amazonflag: --remove-amazon
       magiskver: stable
       devicemodel: redfin
@@ -853,17 +853,17 @@ jobs:
       wsa_ver: ${{ inputs.wsa_ver }}
     secrets: inherit
 
-  build_arm64_kernelsu_gapps_remove_amazon_redfin_retail:
-    name: Build for arm64 as Redfin with KernelSU, GApps and No Amazon Appstore
+  build_arm64_kernelsu_no_gapps_remove_amazon_redfin_retail:
+    name: Build for arm64 as Redfin with KernelSU, No GApps and No Amazon Appstore
     if: inputs.release_type == 'retail'
     permissions: write-all
     needs: [check, check-and-create-tag]
-    uses: ./.github/workflows/build_arm64_old.yml
+    uses: ./.github/workflows/buildarm64.yml
     with:
       arch: arm64
       root: kernelsu
-      gapps: --install-gapps
-      gappsver: MindTheGapps
+      gapps: ""
+      gappsver: none
       amazonflag: --remove-amazon
       magiskver: stable
       devicemodel: redfin
