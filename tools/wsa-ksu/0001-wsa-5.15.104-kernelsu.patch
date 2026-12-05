@@ -288,11 +288,19 @@ index fd93400..421e280 100644
          PT_REGS_SYSCALL_PARM1(&__ksu_regs) = (unsigned long)(a);                                                       \
          PT_REGS_PARM2(&__ksu_regs) = (unsigned long)(b);                                                               \
 diff --git a/kernel/infra/file_wrapper.c b/kernel/infra/file_wrapper.c
-index 7372df0..fb6d1ea 100644
+index 7372df0..304fd16 100644
 --- a/kernel/infra/file_wrapper.c
 +++ b/kernel/infra/file_wrapper.c
-@@ -20,6 +20,7 @@
+@@ -13,13 +13,14 @@
+ #include <linux/version.h>
+ #include <linux/mount.h>
+ 
+-#include "objsec.h"
+ 
+ #include "ksu.h"
+ #include "klog.h" // IWYU pragma: keep
  #include "selinux/selinux.h"
++#include "selinux/symbols.h"
  
  #include "infra/file_wrapper.h"
 +#include "infra/wsa_symbols.h"
