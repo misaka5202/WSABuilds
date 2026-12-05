@@ -244,7 +244,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends curl xz-utils
-          curl -fL --retry 5 --retry-delay 5 -o 7z.tar.xz             https://www.7-zip.org/a/7z2409-linux-x64.tar.xz
+          curl -fL --retry 5 --retry-delay 5 -o 7z.tar.xz             https://github.com/ip7z/7zip/releases/download/24.09/7z2409-linux-x64.tar.xz
           mkdir -p 7zz-bin
           tar -xf 7z.tar.xz -C 7zz-bin
           chmod +x 7zz-bin/7zz
