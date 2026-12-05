@@ -1,0 +1,288 @@
+name: Build WSA KernelSU (LKM)
+
+# Builds a KernelSU out-of-tree module (kernelsu.ko) against the vendor kernel
+# shipped inside a WSABuilds package, patches Tools/initrd.img with a small
+# static loader that insmods the module at boot, and repacks a ready-to-install
+# 7z package. The vendor kernel binary itself is never replaced.
+#
+# Outputs are workflow artifacts only: no releases, tags, issues or PRs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_ref:
+        description: "KernelSU ref (tag / branch / commit)"
+        required: true
+        default: "v3.3.1"
+      kernel_tag:
+        description: "WSA-Linux-Kernel branch version (WSA 2407 = 5.15.104.4)"
+        required: true
+        default: "5.15.104.4"
+      wsa_release:
+        description: "Upstream WSABuilds release tag"
+        required: true
+        default: "Windows_11_2407.40000.4.0_LTS_8"
+      wsa_asset:
+        description: "Upstream asset file name"
+        required: true
+        default: "WSA_2407.40000.4.0_x64_Release-Nightly-NoGApps-NoAmazon.7z"
+      mode:
+        description: "check = apply patch only; full = build module and package"
+        type: choice
+        options:
+          - check
+          - full
+        default: full
+
+permissions:
+  contents: read
+
+env:
+  KSU_REPO: https://github.com/tiann/KernelSU
+  WSA_KERNEL_REPO: https://github.com/microsoft/WSA-Linux-Kernel
+  CLANG_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-12.0.1/clang+llvm-12.0.1-x86_64-linux-gnu-ubuntu-16.04.tar.xz
+  KSU_PATCH: tools/wsa-ksu/0001-wsa-5.15.104-kernelsu.patch
+  RELEASES: https://github.com/MustardChef/WSABuilds/releases/download
+
+jobs:
+  patch-check:
+    name: Patch check (${{ inputs.ksu_ref }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone KernelSU
+        run: |
+          git clone --depth 1 --branch "${{ inputs.ksu_ref }}" "$KSU_REPO" ksu
+          git -C ksu log --oneline -1
+
+      - name: Apply WSA integration patch
+        run: |
+          set -euo pipefail
+          cd ksu
+          if git apply --check "../$KSU_PATCH"; then
+            git apply "../$KSU_PATCH"
+            echo "patch applies cleanly"
+            exit 0
+          fi
+          echo "::error::patch does not apply to ${{ inputs.ksu_ref }}"
+          git apply --reject "../$KSU_PATCH" || true
+          find . -name '*.rej' -print -exec cat {} \;
+          exit 1
+
+  build-module:
+    name: Build kernelsu.ko
+    needs: patch-check
+    if: inputs.mode == 'full'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    outputs:
+      kernel_sha: ${{ steps.locate.outputs.kernel_sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git bc bison flex libelf-dev libssl-dev libncurses-dev \
+            python3 rsync cpio kmod binutils curl xz-utils zlib1g-dev p7zip-full
+
+      - name: Cache clang 12 toolchain
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/clang12
+          key: clang12-0-1-ubuntu16-04
+
+      - name: Download clang 12.0.1
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-delay 5 -o clang12.tar.xz "$CLANG_URL"
+          mkdir -p clang12
+          tar -xf clang12.tar.xz -C clang12 --strip-components=1
+          rm -f clang12.tar.xz
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang12/bin:$PATH"
+          clang --version | head -1
+          ld.lld --version | head -1
+
+      - name: Cache upstream WSA package
+        id: wsa-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/upstream
+          key: wsa-tools-${{ inputs.wsa_release }}-${{ inputs.wsa_asset }}
+
+      - name: Download and extract upstream kernel + initrd
+        id: locate
+        run: |
+          set -euo pipefail
+          mkdir -p upstream
+          if [ ! -f upstream/pkg.7z ]; then
+            curl -fL --retry 5 --retry-delay 5 -o upstream/pkg.7z \
+              "$RELEASES/${{ inputs.wsa_release }}/${{ inputs.wsa_asset }}"
+          fi
+          7z l upstream/pkg.7z | grep -E 'Tools/(kernel|initrd\.img)$' || true
+          7z x -y -oupstream upstream/pkg.7z "*/Tools/kernel" "*/Tools/initrd.img" \
+            "Tools/kernel" "Tools/initrd.img" >/dev/null || true
+          kernel=$(find upstream -name kernel -path '*Tools*' -print -quit)
+          initrd=$(find upstream -name initrd.img -path '*Tools*' -print -quit)
+          [ -n "$kernel" ] && [ -n "$initrd" ] || { echo "::error::kernel/initrd not found in archive"; exit 1; }
+          sha=$(sha256sum "$kernel" | awk '{print $1}')
+          echo "kernel_sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "kernel: $kernel ($(stat -c%s "$kernel") bytes)"
+          echo "initrd: $initrd ($(stat -c%s "$initrd") bytes)"
+
+      - name: Restore kernel build tree
+        id: tree-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/WSA-Linux-Kernel
+          key: wsa-kernel-${{ inputs.kernel_tag }}-${{ steps.locate.outputs.kernel_sha }}-clang12
+
+      - name: Clone WSA kernel
+        if: steps.tree-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "android-lts/latte-2/${{ inputs.kernel_tag }}" \
+            "$WSA_KERNEL_REPO" WSA-Linux-Kernel
+
+      - name: Configure and build kernel tree
+        if: steps.tree-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang12/bin:$PATH"
+          cd WSA-Linux-Kernel
+          kernel=$(find ../upstream -name kernel -path '*Tools*' -print -quit)
+          ./scripts/extract-ikconfig "$kernel" > .config
+          grep -q '^CONFIG_MODULES=y' .config
+          grep -q '^CONFIG_KPROBES=y' .config
+          make ARCH=x86_64 LLVM=1 LLVM_IAS=1 olddefconfig
+          make -j"$(nproc)" ARCH=x86_64 LLVM=1 LLVM_IAS=1
+          test -s vmlinux
+          test -s Module.symvers
+          rm -rf .git
+
+      - name: Save kernel build tree
+        if: steps.tree-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/WSA-Linux-Kernel
+          key: wsa-kernel-${{ inputs.kernel_tag }}-${{ steps.locate.outputs.kernel_sha }}-clang12
+
+      - name: Build module with symbol verification
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang12/bin:$PATH"
+          git clone --depth 1 --branch "${{ inputs.ksu_ref }}" "$KSU_REPO" ksu
+          git -C ksu apply "$PWD/$KSU_PATCH"
+          bash tools/wsa-ksu/verify-wsa-core-symbols.sh "$PWD/ksu" "$PWD/WSA-Linux-Kernel"
+
+      - name: Verify vermagic
+        run: |
+          set -euo pipefail
+          module=ksu/kernel/kernelsu.ko
+          test -s "$module"
+          vermagic=$(modinfo -F vermagic "$module")
+          echo "vermagic: $vermagic"
+          echo "$vermagic" | grep -q '^5\.15\.104-windows-subsystem-for-android'
+
+      - name: Patch initrd with loader
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang12/bin:$PATH"
+          initrd=$(find upstream -name initrd.img -path '*Tools*' -print -quit)
+          cp ksu/kernel/kernelsu.ko tools/wsa-ksu/initrdLoader/kernel.ko
+          bash tools/wsa-ksu/initrdLoader/initrdLoader.sh "$initrd"
+          ls -l tools/wsa-ksu/initrdLoader/initrd-wsa-ksu.img
+
+      - name: Collect LKM bundle
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp ksu/kernel/kernelsu.ko out/
+          cp tools/wsa-ksu/initrdLoader/initrd-wsa-ksu.img out/
+          echo "${{ inputs.ksu_ref }}" > out/KSU_VERSION
+          sha256sum out/* > out/SHA256SUMS.txt
+          cat out/SHA256SUMS.txt
+
+      - name: Upload LKM bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsa-ksu-lkm-x64-${{ inputs.kernel_tag }}-${{ inputs.ksu_ref }}
+          path: out/
+          if-no-files-found: error
+
+  build-package:
+    name: Repack installable package
+    needs: [patch-check, build-module]
+    if: inputs.mode == 'full'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Download LKM bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: wsa-ksu-lkm-x64-${{ inputs.kernel_tag }}-${{ inputs.ksu_ref }}
+          path: lkm
+
+      - name: Install p7zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends p7zip-full curl
+
+      - name: Cache upstream archive
+        id: wsa-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/archive
+          key: wsa-archive-${{ inputs.wsa_release }}-${{ inputs.wsa_asset }}
+
+      - name: Download upstream archive
+        run: |
+          set -euo pipefail
+          mkdir -p archive
+          if [ ! -f archive/pkg.7z ]; then
+            curl -fL --retry 5 --retry-delay 5 -o archive/pkg.7z \
+              "$RELEASES/${{ inputs.wsa_release }}/${{ inputs.wsa_asset }}"
+          fi
+          ls -l archive/pkg.7z
+
+      - name: Unpack, inject, verify kernel untouched
+        run: |
+          set -euo pipefail
+          mkdir -p pkg
+          7z x -y -opkg archive/pkg.7z >/dev/null
+          kernel=$(find pkg -name kernel -path '*Tools*' -print -quit)
+          initrd=$(find pkg -name initrd.img -path '*Tools*' -print -quit)
+          [ -n "$kernel" ] && [ -n "$initrd" ] || { echo "::error::unexpected archive layout"; exit 1; }
+          sha_pkg=$(sha256sum "$kernel" | awk '{print $1}')
+          sha_expected="${{ needs.build-module.outputs.kernel_sha }}"
+          echo "kernel in package: $sha_pkg"
+          echo "kernel in module job: $sha_expected"
+          [ "$sha_pkg" = "$sha_expected" ] || { echo "::error::package kernel differs from build kernel"; exit 1; }
+          cp lkm/kernelsu.ko "$(dirname "$kernel")/kernelsu.ko"
+          cp lkm/initrd-wsa-ksu.img "$initrd"
+          echo "initrd sha256: $(sha256sum "$initrd" | awk '{print $1}')"
+
+      - name: Repack 7z
+        run: |
+          set -euo pipefail
+          name="WSA_2407.40000.4.0_x64_Release-Nightly-with-KernelSU-${{ inputs.ksu_ref }}-NoGApps-NoAmazon.7z"
+          ( cd pkg && 7z a -t7z -mx=5 -bso0 -bsp0 "../$name" . )
+          ls -l "$name"
+          sha256sum "$name" > "$name.sha256"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsa-package-kernelsu-${{ inputs.ksu_ref }}
+          path: |
+            WSA_2407.40000.4.0_x64_Release-Nightly-with-KernelSU-${{ inputs.ksu_ref }}-NoGApps-NoAmazon.7z
+            WSA_2407.40000.4.0_x64_Release-Nightly-with-KernelSU-${{ inputs.ksu_ref }}-NoGApps-NoAmazon.7z.sha256
+          if-no-files-found: error

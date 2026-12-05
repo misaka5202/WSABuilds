@@ -1,0 +1,1093 @@
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index 6c92a01..d4b4c21 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -26,6 +26,7 @@ kernelsu-objs += infra/event_queue.o
+ kernelsu-objs += infra/seccomp_cache.o
+ kernelsu-objs += infra/su_mount_ns.o
+ kernelsu-objs += infra/symbol_resolver.o
++kernelsu-objs += infra/wsa_symbols.o
+ 
+ ifneq ($(CONFIG_KSU_DISABLE_MANAGER),y)
+ kernelsu-objs += manager/apk_sign.o
+@@ -43,6 +44,7 @@ kernelsu-objs += runtime/ksud_integration.o
+ kernelsu-objs += selinux/selinux.o
+ kernelsu-objs += selinux/rules.o
+ kernelsu-objs += selinux/sepolicy.o
++kernelsu-objs += selinux/symbols.o
+ 
+ kernelsu-objs += sulog/event.o
+ kernelsu-objs += sulog/fd.o
+diff --git a/kernel/core/init.c b/kernel/core/init.c
+index 0ca7529..d667416 100644
+--- a/kernel/core/init.c
++++ b/kernel/core/init.c
+@@ -28,6 +28,8 @@
+ #include "feature/module_blacklist.h"
+ #include "feature/shell_su_adb_only.h"
+ #include "infra/symbol_resolver.h"
++#include "selinux/symbols.h"
++#include "infra/wsa_symbols.h"
+ 
+ #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
+ #include <asm/cpufeature.h>
+@@ -92,6 +94,8 @@ module_param_named(bundled, ksu_bundled, bool, 0);
+ 
+ int __init kernelsu_init(void)
+ {
++    int ret = 0;
++
+     pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
+ #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
+     // If the kernel has the hardening patch, X86_FEATURE_INDIRECT_SAFE must be set
+@@ -134,7 +138,26 @@ int __init kernelsu_init(void)
+         return -ENOSYS;
+     }
+ 
+-    ksu_init_symbol_resolver();
++    ret = ksu_init_symbol_resolver();
++    if (ret) {
++        put_cred(ksu_cred);
++        ksu_cred = NULL;
++        return ret;
++    }
++
++    ret = ksu_wsa_symbols_init();
++    if (ret) {
++        put_cred(ksu_cred);
++        ksu_cred = NULL;
++        return ret;
++    }
++
++    ret = ksu_selinux_symbols_init();
++    if (ret) {
++        put_cred(ksu_cred);
++        ksu_cred = NULL;
++        return ret;
++    }
+     ksu_syscall_hook_init();
+ 
+     // Block modules early, before vendor modules are loaded in second stage.
+diff --git a/kernel/feature/kernel_umount.c b/kernel/feature/kernel_umount.c
+index 7e337ab..5179b15 100644
+--- a/kernel/feature/kernel_umount.c
++++ b/kernel/feature/kernel_umount.c
+@@ -41,7 +41,11 @@ static const struct ksu_feature_handler kernel_umount_handler = {
+     .set_handler = kernel_umount_feature_set,
+ };
+ 
++#include "infra/wsa_symbols.h"
++
++#if !KSU_WSA_KERNEL_SYMBOLS
+ extern int path_umount(struct path *path, int flags);
++#endif
+ 
+ static void ksu_umount_mnt(const char *mnt, struct path *path, int flags)
+ {
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index 459f99f..55541be 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -30,6 +30,7 @@
+ #include "ksu.h"
+ #include "policy/feature.h"
+ #include "hook/lsm_hook.h"
++#include "selinux/symbols.h"
+ 
+ static DEFINE_MUTEX(selinux_hide_mutex);
+ static bool ksu_selinux_hide_enabled __read_mostly = false;
+@@ -388,6 +389,8 @@ static void ksu_selinux_hide_unhook();
+ static int ksu_selinux_hide_enable()
+ {
+     int ret;
++    if (!ksu_selinux_hide_symbols_ready())
++        return -EOPNOTSUPP;
+     pr_info("selinux_hide: init selinux hide\n");
+     if (!backup_sepolicy) {
+         pr_err("no backup sepolicy available, please save feature and reboot to retry!\n");
+@@ -516,6 +519,9 @@ static const struct ksu_feature_handler selinux_hide_handler = {
+ 
+ void ksu_selinux_hide_handle_second_stage()
+ {
++    if (!ksu_selinux_hide_symbols_ready())
++        return;
++
+     initialize_fake_status();
+     // https://github.com/torvalds/linux/blame/e8c2f9fdadee7cbc75134dc463c1e0d856d6e5c7/security/selinux/selinuxfs.c#L2014
+     if (fake_status) {
+@@ -527,6 +533,9 @@ void ksu_selinux_hide_handle_second_stage()
+ 
+ void ksu_selinux_hide_handle_post_fs_data()
+ {
++    if (!ksu_selinux_hide_symbols_ready())
++        return;
++
+     static_key_disable(&fake_status_initialize_key.key);
+     if (!fake_status) {
+         pr_err("selinux_hide: fake status is not initialized after post-fs-data!\n");
+@@ -557,6 +566,9 @@ static void hook_selinux_status_open()
+ 
+ void __init ksu_selinux_hide_init()
+ {
++    if (!ksu_selinux_hide_symbols_ready())
++        return;
++
+     if (ksu_register_feature_handler(&selinux_hide_handler)) {
+         pr_err("Failed to register selinux_hide feature handler\n");
+     }
+@@ -570,6 +582,9 @@ void __init ksu_selinux_hide_init()
+ 
+ void __exit ksu_selinux_hide_exit()
+ {
++    if (!ksu_selinux_hide_symbols_ready())
++        return;
++
+     mutex_lock(&selinux_hide_mutex);
+     if (ksu_selinux_hide_running) {
+         ksu_selinux_hide_disable();
+diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
+index f5cd7bf..0adba5d 100644
+--- a/kernel/feature/sucompat.c
++++ b/kernel/feature/sucompat.c
+@@ -27,6 +27,7 @@
+ #include "sulog/event.h"
+ #include "ksu.h"
+ #include "util.h"
++#include "infra/wsa_symbols.h"
+ 
+ #define SU_PATH "/system/bin/su"
+ #define SH_PATH "/system/bin/sh"
+diff --git a/kernel/hook/lsm_hook.c b/kernel/hook/lsm_hook.c
+index 4598c6b..44df8a5 100644
+--- a/kernel/hook/lsm_hook.c
++++ b/kernel/hook/lsm_hook.c
+@@ -148,7 +148,7 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook)
+     if (scalls_count == 0) {
+         unsigned long sym_size = sizeof(struct lsm_static_calls_table);
+         u32 lsm_active_cnt = 5;
+-        if (!kallsyms_lookup_size_offset(scalls_addr, &sym_size, NULL)) {
++        if (!ksu_lookup_symbol_size_offset(scalls_addr, &sym_size, NULL)) {
+             pr_err("failed to get size\n");
+         }
+         unsigned long addr = find_kernel_symbol_exact("lsm_active_cnt");
+@@ -284,7 +284,7 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook)
+         goto out_unlock;
+     }
+     unsigned long heads_size = sizeof(struct security_hook_heads);
+-    if (!kallsyms_lookup_size_offset(heads_addr, &heads_size, NULL)) {
++    if (!ksu_lookup_symbol_size_offset(heads_addr, &heads_size, NULL)) {
+         pr_warn("lookup head size failed");
+     }
+ 
+diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
+index c11eb9d..de255ec 100644
+--- a/kernel/hook/syscall_hook_manager.c
++++ b/kernel/hook/syscall_hook_manager.c
+@@ -19,6 +19,7 @@
+ #include "hook/setuid_hook.h"
+ #include "hook/syscall_hook.h"
+ #include "hook/syscall_event_bridge.h"
++#include "infra/wsa_symbols.h"
+ #if defined(__riscv)
+ #include "hook/riscv64/syscall_regs.h"
+ #endif
+@@ -143,7 +144,11 @@ void __init ksu_syscall_hook_manager_init(void)
+     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
+ 
+ #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
++#if KSU_WSA_KERNEL_SYMBOLS
++    ret = tracepoint_probe_register_prio(ksu_wsa_sys_enter_ptr, (void *)ksu_sys_enter_handler, NULL, INT_MIN);
++#else
+     ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
++#endif
+ #ifndef CONFIG_KRETPROBES
+     ksu_mark_running_process_locked();
+ #endif
+@@ -162,7 +167,11 @@ void __exit ksu_syscall_hook_manager_exit(void)
+ {
+     pr_info("hook_manager: ksu_hook_manager_exit called\n");
+ #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
++#if KSU_WSA_KERNEL_SYMBOLS
++    tracepoint_probe_unregister(ksu_wsa_sys_enter_ptr, (void *)ksu_sys_enter_handler, NULL);
++#else
+     unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
++#endif
+     tracepoint_synchronize_unregister();
+     pr_info("hook_manager: sys_enter tracepoint unregistered\n");
+ #endif
+diff --git a/kernel/hook/x86_64/patch_memory.c b/kernel/hook/x86_64/patch_memory.c
+index ebc76f3..205d264 100644
+--- a/kernel/hook/x86_64/patch_memory.c
++++ b/kernel/hook/x86_64/patch_memory.c
+@@ -18,6 +18,8 @@
+ #include <asm/pgtable.h>
+ #include <asm/page.h>
+ #include <asm/fixmap.h>
++#include "infra/wsa_symbols.h"
++#include "infra/wsa_symbols.h"
+ 
+ // --- Architecture-specific Page Table to Physical Address translation ---
+ #define KSU_P4D_TO_PHYS(p4d) ((unsigned long)p4d_pfn(p4d) << PAGE_SHIFT)
+@@ -136,14 +138,22 @@ static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
+     pr_debug("phy addr for patch 0x%lx: 0x%lx\n", p, phy);
+ 
+     // Modern x86 removes FIX_TEXT_POKE0. FIX_BTMAP_BEGIN is universal and safe here.
++#if KSU_WSA_KERNEL_SYMBOLS
++    ksu_wsa_native_set_fixmap_fn(FIX_BTMAP_BEGIN, phy & PAGE_MASK, FIXMAP_PAGE_NORMAL);
++#else
+     set_fixmap(FIX_BTMAP_BEGIN, phy & PAGE_MASK);
++#endif
+     void *map = (void *)(fix_to_virt(FIX_BTMAP_BEGIN) + (phy & ~PAGE_MASK));
+ 
+     pr_debug("fixmap addr for patch 0x%lx: 0x%lx\n", p, (unsigned long)map);
+ 
+     ret = (int)copy_to_kernel_nofault(map, src, len);
+ 
++#if KSU_WSA_KERNEL_SYMBOLS
++    ksu_wsa_native_set_fixmap_fn(FIX_BTMAP_BEGIN, 0, FIXMAP_PAGE_CLEAR);
++#else
+     clear_fixmap(FIX_BTMAP_BEGIN);
++#endif
+ 
+     if (!ret) {
+         if (flags & KSU_PATCH_TEXT_FLUSH_ICACHE)
+diff --git a/kernel/include/util.h b/kernel/include/util.h
+index fd93400..421e280 100644
+--- a/kernel/include/util.h
++++ b/kernel/include/util.h
+@@ -11,6 +11,7 @@
+ #include <linux/ptrace.h>
+ 
+ #include "arch.h"
++#include "infra/wsa_symbols.h"
+ 
+ #if defined(__aarch64__)
+ #define KSU_SYS_PREFIX(name) __arm64_sys_##name
+@@ -23,6 +24,14 @@ static_assert(1 == 0, "Unsupported architecture!");
+ #define KSU_SYS_PREFIX(name) sys_##name
+ #endif
+ 
++#if KSU_WSA_KERNEL_SYMBOLS
++#undef KSU_SYS_PREFIX
++#define KSU_SYS_PREFIX(name) ksu_wsa_sys_##name##_fn
++#define KSU_DECLARE_SYSCALL(name)
++#else
++#define KSU_DECLARE_SYSCALL(name) extern long KSU_SYS_PREFIX(name)(const struct pt_regs *);
++#endif
++
+ /**
+  * ksyscall: call syscalls from kernelspace
+  * - tries to copy unistd's syscall()
+@@ -31,7 +40,7 @@ static_assert(1 == 0, "Unsupported architecture!");
+  */
+ #define __ksyscall(name, a, b, c, d, e, f)                                                                             \
+     ({                                                                                                                 \
+-        extern long KSU_SYS_PREFIX(name)(const struct pt_regs *);                                                      \
++        KSU_DECLARE_SYSCALL(name)                                                                                      \
+         struct pt_regs __ksu_regs = { 0 };                                                                             \
+         PT_REGS_SYSCALL_PARM1(&__ksu_regs) = (unsigned long)(a);                                                       \
+         PT_REGS_PARM2(&__ksu_regs) = (unsigned long)(b);                                                               \
+diff --git a/kernel/infra/file_wrapper.c b/kernel/infra/file_wrapper.c
+index 7372df0..fb6d1ea 100644
+--- a/kernel/infra/file_wrapper.c
++++ b/kernel/infra/file_wrapper.c
+@@ -20,6 +20,7 @@
+ #include "selinux/selinux.h"
+ 
+ #include "infra/file_wrapper.h"
++#include "infra/wsa_symbols.h"
+ 
+ struct ksu_file_wrapper {
+     struct file *orig;
+diff --git a/kernel/infra/su_mount_ns.c b/kernel/infra/su_mount_ns.c
+index 1b1ab1d..f4badc6 100644
+--- a/kernel/infra/su_mount_ns.c
++++ b/kernel/infra/su_mount_ns.c
+@@ -21,8 +21,12 @@
+ #include "infra/su_mount_ns.h"
+ #include "util.h"
+ 
++#include "infra/wsa_symbols.h"
++
++#if !KSU_WSA_KERNEL_SYMBOLS
+ extern int path_mount(const char *dev_name, struct path *path, const char *type_page, unsigned long flags,
+                       void *data_page);
++#endif
+ 
+ // global mode , need CAP_SYS_ADMIN and CAP_SYS_CHROOT to perform setns
+ static void ksu_mnt_ns_global(void)
+diff --git a/kernel/infra/symbol_resolver.c b/kernel/infra/symbol_resolver.c
+index f957669..9b80393 100644
+--- a/kernel/infra/symbol_resolver.c
++++ b/kernel/infra/symbol_resolver.c
+@@ -1,4 +1,5 @@
+ #include <linux/kallsyms.h>
++#include <linux/kprobes.h>
+ #include <linux/module.h>
+ #include <linux/string.h>
+ #include <linux/version.h>
+@@ -32,6 +33,11 @@ static int (*kallsyms_on_each_symbol_fn)(int (*fn)(void *, const char *, struct
+                                          void *data) = NULL;
+ #endif
+ 
++#if defined(MODULE) && !ALWAYS_HAVE_ON_EACH_SYMBOL
++static typeof(&kallsyms_lookup_name) ksu_kallsyms_lookup_name_fn;
++static typeof(&kallsyms_lookup) ksu_kallsyms_lookup_fn;
++#endif
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+ #define HAVE_ON_EACH_MATCH_SYMBOL 1
+ #else
+@@ -56,6 +62,22 @@ struct ksu_lookup_symbol_ctx {
+ 
+ unsigned long __nocfi find_kernel_symbol_exact(const char *symbol_name)
+ {
++#if defined(MODULE) && !ALWAYS_HAVE_ON_EACH_SYMBOL
++    unsigned long addr;
++    char *module_name = NULL;
++    char buf[KSYM_SYMBOL_LEN];
++
++    if (!symbol_name || !symbol_name[0] || !ksu_kallsyms_lookup_name_fn || !ksu_kallsyms_lookup_fn)
++        return 0;
++    addr = ksu_kallsyms_lookup_name_fn(symbol_name);
++    if (!addr || !ksu_kallsyms_lookup_fn(addr, NULL, NULL, &module_name, buf))
++        return 0;
++    if (module_name) {
++        pr_warn("ignore symbol %s of module %s\n", symbol_name, module_name);
++        return 0;
++    }
++    return addr;
++#else
+     unsigned long addr = 0;
+ #if HAVE_ON_EACH_MATCH_SYMBOL
+     if (likely(kallsyms_on_each_match_symbol_fn)) {
+@@ -74,6 +96,26 @@ unsigned long __nocfi find_kernel_symbol_exact(const char *symbol_name)
+         return 0;
+     }
+     return addr;
++#endif
++}
++
++int __nocfi ksu_lookup_symbol_size_offset(unsigned long addr, unsigned long *symbolsize, unsigned long *offset)
++{
++#if defined(MODULE) && !ALWAYS_HAVE_ON_EACH_SYMBOL
++    unsigned long size = 0, off = 0;
++    char *module_name = NULL;
++    char buf[KSYM_SYMBOL_LEN];
++
++    if (!addr || !ksu_kallsyms_lookup_fn || !ksu_kallsyms_lookup_fn(addr, &size, &off, &module_name, buf))
++        return 0;
++    if (symbolsize)
++        *symbolsize = size;
++    if (offset)
++        *offset = off;
++    return 1;
++#else
++    return kallsyms_lookup_size_offset(addr, symbolsize, offset);
++#endif
+ }
+ 
+ static inline bool ksu_symbol_has_suffix(const char *name, size_t name_len, const char *suffix, size_t suffix_len)
+@@ -172,9 +214,43 @@ void *ksu_resolve_symbol_for_functable_hook(const char *symbol_name)
+ #endif
+ }
+ 
+-void __init ksu_init_symbol_resolver()
++int __init __nocfi ksu_init_symbol_resolver(void)
+ {
+-#if !ALWAYS_HAVE_ON_EACH_SYMBOL
++#if defined(MODULE) && !ALWAYS_HAVE_ON_EACH_SYMBOL
++#if IS_ENABLED(CONFIG_KPROBES)
++    struct kprobe kp = {
++        .symbol_name = "kallsyms_lookup_name",
++        .flags = KPROBE_FLAG_DISABLED,
++    };
++    unsigned long addr;
++    int ret;
++
++    ret = register_kprobe(&kp);
++    if (ret) {
++        pr_err("symbol resolver: kallsyms lookup kprobe failed: %d\n", ret);
++        return ret;
++    }
++    addr = (unsigned long)kp.addr;
++    unregister_kprobe(&kp);
++    if (!addr)
++        return -ENOENT;
++    ksu_kallsyms_lookup_name_fn = (typeof(ksu_kallsyms_lookup_name_fn))addr;
++    addr = ksu_kallsyms_lookup_name_fn("kallsyms_lookup");
++    if (!addr) {
++        ksu_kallsyms_lookup_name_fn = NULL;
++        pr_err("symbol resolver: kallsyms_lookup not found\n");
++        return -ENOENT;
++    }
++    ksu_kallsyms_lookup_fn = (typeof(ksu_kallsyms_lookup_fn))addr;
++    kallsyms_on_each_symbol_fn = (typeof(kallsyms_on_each_symbol_fn))
++        find_kernel_symbol_exact("kallsyms_on_each_symbol");
++    if (!kallsyms_on_each_symbol_fn)
++        pr_info("symbol resolver: no kallsyms walker, using per-name lookups\n");
++#else
++    pr_err("symbol resolver: CONFIG_KPROBES is required for this module\n");
++    return -EOPNOTSUPP;
++#endif
++#elif !ALWAYS_HAVE_ON_EACH_SYMBOL
+     kallsyms_on_each_symbol_fn = find_kernel_symbol_exact("kallsyms_on_each_symbol");
+     if (!kallsyms_on_each_symbol_fn) {
+         pr_warn("kallsyms_on_each_symbol not found!\n");
+@@ -186,4 +262,5 @@ void __init ksu_init_symbol_resolver()
+         pr_warn("kallsyms_on_each_match_symbol not found!\n");
+     }
+ #endif
++    return 0;
+ }
+diff --git a/kernel/infra/symbol_resolver.h b/kernel/infra/symbol_resolver.h
+index 8ce4ef1..933bc42 100644
+--- a/kernel/infra/symbol_resolver.h
++++ b/kernel/infra/symbol_resolver.h
+@@ -3,6 +3,7 @@
+ 
+ void *ksu_resolve_symbol_for_functable_hook(const char *symbol_name);
+ unsigned long find_kernel_symbol_exact(const char *symbol_name);
+-void ksu_init_symbol_resolver();
++int ksu_lookup_symbol_size_offset(unsigned long addr, unsigned long *symbolsize, unsigned long *offset);
++int ksu_init_symbol_resolver(void);
+ 
+ #endif
+diff --git a/kernel/infra/wsa_symbols.c b/kernel/infra/wsa_symbols.c
+new file mode 100644
+index 0000000..fdee257
+--- /dev/null
++++ b/kernel/infra/wsa_symbols.c
+@@ -0,0 +1,57 @@
++#define KSU_WSA_SYMBOLS_IMPL
++#include "infra/wsa_symbols.h"
++
++#if KSU_WSA_KERNEL_SYMBOLS
++#include <linux/errno.h>
++#include "infra/symbol_resolver.h"
++#include "klog.h"
++
++#define KSU_DEFINE_WSA_FUNCTION(name) typeof(&name) ksu_wsa_##name##_fn __ro_after_init;
++KSU_WSA_FUNCTIONS(KSU_DEFINE_WSA_FUNCTION)
++#undef KSU_DEFINE_WSA_FUNCTION
++#define KSU_DEFINE_WSA_SYSCALL(name) sys_call_ptr_t ksu_wsa_sys_##name##_fn __ro_after_init;
++KSU_WSA_SYSCALLS(KSU_DEFINE_WSA_SYSCALL)
++#undef KSU_DEFINE_WSA_SYSCALL
++typeof(&init_mm) ksu_wsa_init_mm_ptr __ro_after_init;
++typeof(&mntns_operations) ksu_wsa_mntns_operations_ptr __ro_after_init;
++struct tracepoint *ksu_wsa_sys_enter_ptr __ro_after_init;
++
++int __init ksu_wsa_symbols_init(void)
++{
++#define KSU_WSA_FUNCTION_NAME(name) #name,
++#define KSU_WSA_SYSCALL_NAME(name) "__x64_sys_" #name,
++    static const char *const names[] = {
++        KSU_WSA_FUNCTIONS(KSU_WSA_FUNCTION_NAME)
++        KSU_WSA_SYSCALLS(KSU_WSA_SYSCALL_NAME)
++        "init_mm", "mntns_operations", "__tracepoint_sys_enter",
++    };
++#undef KSU_WSA_FUNCTION_NAME
++#undef KSU_WSA_SYSCALL_NAME
++    unsigned long addrs[ARRAY_SIZE(names)];
++    u32 i;
++    int ret = ksu_lookup_kernel_symbols(names, addrs, ARRAY_SIZE(names));
++
++    if (ret < 0)
++        return ret;
++    for (i = 0; i < ARRAY_SIZE(names); i++) {
++        if (!addrs[i]) {
++            pr_err("Required WSA kernel symbol not found: %s\n", names[i]);
++            ret = -ENOENT;
++        }
++    }
++    if (ret < 0)
++        return ret;
++
++    i = 0;
++#define KSU_ASSIGN_WSA_FUNCTION(name) ksu_wsa_##name##_fn = (typeof(ksu_wsa_##name##_fn))addrs[i++];
++    KSU_WSA_FUNCTIONS(KSU_ASSIGN_WSA_FUNCTION)
++#undef KSU_ASSIGN_WSA_FUNCTION
++#define KSU_ASSIGN_WSA_SYSCALL(name) ksu_wsa_sys_##name##_fn = (sys_call_ptr_t)addrs[i++];
++    KSU_WSA_SYSCALLS(KSU_ASSIGN_WSA_SYSCALL)
++#undef KSU_ASSIGN_WSA_SYSCALL
++    ksu_wsa_init_mm_ptr = (typeof(ksu_wsa_init_mm_ptr))addrs[i++];
++    ksu_wsa_mntns_operations_ptr = (typeof(ksu_wsa_mntns_operations_ptr))addrs[i++];
++    ksu_wsa_sys_enter_ptr = (struct tracepoint *)addrs[i++];
++    return 0;
++}
++#endif
+diff --git a/kernel/infra/wsa_symbols.h b/kernel/infra/wsa_symbols.h
+new file mode 100644
+index 0000000..857ce32
+--- /dev/null
++++ b/kernel/infra/wsa_symbols.h
+@@ -0,0 +1,95 @@
++#ifndef __KSU_WSA_SYMBOLS_H
++#define __KSU_WSA_SYMBOLS_H
++
++#include <linux/init.h>
++#include <linux/types.h>
++#include <linux/version.h>
++
++#if defined(MODULE) && defined(CONFIG_X86_64) && \
++    LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
++#define KSU_WSA_KERNEL_SYMBOLS 1
++#else
++#define KSU_WSA_KERNEL_SYMBOLS 0
++#endif
++
++#if KSU_WSA_KERNEL_SYMBOLS
++#include <linux/cred.h>
++#include <linux/fs.h>
++#include <linux/fs_struct.h>
++#include <linux/mm.h>
++#include <linux/namei.h>
++#include <linux/pid.h>
++#include <linux/proc_ns.h>
++#include <linux/sched/user.h>
++#include <linux/security.h>
++#include <linux/task_work.h>
++#include <linux/tracepoint.h>
++#include <linux/uaccess.h>
++#include <asm/fixmap.h>
++#include <asm/syscall.h>
++
++/* These internal interfaces have no public declaration in the target headers. */
++extern void ext4_unregister_sysfs(struct super_block *sb);
++extern int path_mount(const char *dev_name, struct path *path, const char *type_page,
++                      unsigned long flags, void *data_page);
++extern int path_umount(struct path *path, int flags);
++extern void seccomp_filter_release(struct task_struct *tsk);
++
++#define KSU_WSA_FUNCTIONS(X) \
++    X(alloc_uid) \
++    X(change_pid) \
++    X(copy_to_kernel_nofault) \
++    X(ext4_unregister_sysfs) \
++    X(native_set_fixmap) \
++    X(ns_get_path) \
++    X(path_mount) \
++    X(path_umount) \
++    X(seccomp_filter_release) \
++    X(security_inode_init_security_anon) \
++    X(set_cred_ucounts) \
++    X(set_fs_pwd) \
++    X(strncpy_from_user_nofault) \
++    X(task_work_add)
++
++#define KSU_WSA_SYSCALLS(X) \
++    X(close) \
++    X(setns) \
++    X(unshare)
++
++#define KSU_DECLARE_WSA_FUNCTION(name) extern typeof(&name) ksu_wsa_##name##_fn;
++KSU_WSA_FUNCTIONS(KSU_DECLARE_WSA_FUNCTION)
++#undef KSU_DECLARE_WSA_FUNCTION
++#define KSU_DECLARE_WSA_SYSCALL(name) extern sys_call_ptr_t ksu_wsa_sys_##name##_fn;
++KSU_WSA_SYSCALLS(KSU_DECLARE_WSA_SYSCALL)
++#undef KSU_DECLARE_WSA_SYSCALL
++extern typeof(&init_mm) ksu_wsa_init_mm_ptr;
++extern typeof(&mntns_operations) ksu_wsa_mntns_operations_ptr;
++extern struct tracepoint *ksu_wsa_sys_enter_ptr;
++
++int __init ksu_wsa_symbols_init(void);
++
++#ifndef KSU_WSA_SYMBOLS_IMPL
++#define alloc_uid ksu_wsa_alloc_uid_fn
++#define change_pid ksu_wsa_change_pid_fn
++#define copy_to_kernel_nofault ksu_wsa_copy_to_kernel_nofault_fn
++#define ext4_unregister_sysfs ksu_wsa_ext4_unregister_sysfs_fn
++#define ns_get_path ksu_wsa_ns_get_path_fn
++#define path_mount ksu_wsa_path_mount_fn
++#define path_umount ksu_wsa_path_umount_fn
++#define seccomp_filter_release ksu_wsa_seccomp_filter_release_fn
++#define security_inode_init_security_anon ksu_wsa_security_inode_init_security_anon_fn
++#define set_cred_ucounts ksu_wsa_set_cred_ucounts_fn
++#define set_fs_pwd ksu_wsa_set_fs_pwd_fn
++#define strncpy_from_user_nofault ksu_wsa_strncpy_from_user_nofault_fn
++#define task_work_add ksu_wsa_task_work_add_fn
++#define init_mm (*ksu_wsa_init_mm_ptr)
++#define mntns_operations (*ksu_wsa_mntns_operations_ptr)
++#endif
++#else
++static inline int ksu_wsa_symbols_init(void)
++{
++    return 0;
++}
++#endif
++
++#endif
+diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
+index dc785e3..d861477 100644
+--- a/kernel/manager/pkg_observer.c
++++ b/kernel/manager/pkg_observer.c
+@@ -10,6 +10,7 @@
+ #include <linux/version.h>
+ #include "klog.h" // IWYU pragma: keep
+ #include "manager/throne_tracker.h"
++#include "infra/wsa_symbols.h"
+ 
+ #define MASK_SYSTEM (FS_CREATE | FS_MOVE | FS_EVENT_ON_CHILD)
+ 
+diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
+index e5735d6..79dd9c0 100644
+--- a/kernel/policy/allowlist.c
++++ b/kernel/policy/allowlist.c
+@@ -25,6 +25,7 @@
+ #include "manager/manager_identity.h"
+ #include "infra/su_mount_ns.h"
+ #include "feature/shell_su_adb_only.h"
++#include "infra/wsa_symbols.h"
+ 
+ #define FILE_MAGIC 0x7f4b5355 // ' KSU', u32
+ #define FILE_FORMAT_VERSION 4 // u32
+diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
+index 10d0326..4459902 100644
+--- a/kernel/policy/app_profile.c
++++ b/kernel/policy/app_profile.c
+@@ -64,7 +64,11 @@ void setup_groups(struct root_profile *profile, struct cred *cred)
+     put_group_info(group_info);
+ }
+ 
++#include "infra/wsa_symbols.h"
++
++#if !KSU_WSA_KERNEL_SYMBOLS
+ void seccomp_filter_release(struct task_struct *tsk);
++#endif
+ 
+ // https://cs.android.com/android/_/android/kernel/common/+/5346453405bf12d7ed6003f45dd47b71744fe1be
+ // Some 15-6.6 kernel have this backport while others don't have, e.g. Pixel 10
+@@ -244,7 +248,7 @@ void __init ksu_app_profile_init(void)
+     int ret;
+     void *raw_spin_lock_irq_sym = find_kernel_symbol_exact("_raw_spin_lock_irq");
+     void *seccomp_filter_release_sym = find_kernel_symbol_exact("seccomp_filter_release");
+-    ret = kallsyms_lookup_size_offset(seccomp_filter_release_sym, &size, NULL);
++    ret = ksu_lookup_symbol_size_offset((unsigned long)seccomp_filter_release_sym, &size, NULL);
+     if (!ret || !size) {
+         pr_err("failed to get size of seccomp_filter_release: %d, use 128\n", ret);
+         size = 128;
+diff --git a/kernel/runtime/boot_event.c b/kernel/runtime/boot_event.c
+index 91848e6..49ad796 100644
+--- a/kernel/runtime/boot_event.c
++++ b/kernel/runtime/boot_event.c
+@@ -36,7 +36,11 @@ void on_post_fs_data(void)
+     ksu_feature_apply_forced();
+ }
+ 
++#include "infra/wsa_symbols.h"
++
++#if !KSU_WSA_KERNEL_SYMBOLS
+ extern void ext4_unregister_sysfs(struct super_block *sb);
++#endif
+ 
+ int nuke_ext4_sysfs(const char *mnt)
+ {
+diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
+index e8c6994..6bf46d8 100644
+--- a/kernel/runtime/ksud_integration.c
++++ b/kernel/runtime/ksud_integration.c
+@@ -29,6 +29,7 @@
+ #include "selinux/selinux.h"
+ #include "hook/syscall_hook.h"
+ #include "hook/syscall_event_bridge.h"
++#include "infra/wsa_symbols.h"
+ 
+ // clang-format off
+ static const char KERNEL_SU_RC[] =
+diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
+index 768b9a2..9a4ad89 100644
+--- a/kernel/selinux/rules.c
++++ b/kernel/selinux/rules.c
+@@ -26,6 +26,8 @@ extern int avc_ss_reset(u32 seqno);
+ #else
+ extern int avc_ss_reset(struct selinux_avc *avc, u32 seqno);
+ #endif
++#include "selinux/symbols.h"
++
+ // reset avc cache table, otherwise the new rules will not take effect if already denied
+ static void reset_avc_cache()
+ {
+diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
+index e5dcc4d..f73107a 100644
+--- a/kernel/selinux/selinux.c
++++ b/kernel/selinux/selinux.c
+@@ -5,6 +5,7 @@
+ #include "linux/version.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "ksu.h"
++#include "selinux/symbols.h"
+ 
+ /*
+  * Cached SID values for frequently checked contexts.
+diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
+index b00e517..6a4e641 100644
+--- a/kernel/selinux/sepolicy.c
++++ b/kernel/selinux/sepolicy.c
+@@ -13,6 +13,7 @@
+ #include "sepolicy.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "ss/symtab.h"
++#include "selinux/symbols.h"
+ 
+ #define KSU_SUPPORT_ADD_TYPE
+ 
+diff --git a/kernel/selinux/symbols.c b/kernel/selinux/symbols.c
+new file mode 100644
+index 0000000..c8c8a51
+--- /dev/null
++++ b/kernel/selinux/symbols.c
+@@ -0,0 +1,77 @@
++#define KSU_SELINUX_SYMBOLS_IMPL
++#include "selinux/symbols.h"
++
++#if KSU_WSA_SELINUX_SYMBOLS
++#include <linux/errno.h>
++#include "infra/symbol_resolver.h"
++#include "klog.h"
++
++#define KSU_DEFINE_SELINUX_FUNCTION(name) typeof(&name) ksu_##name##_fn __ro_after_init;
++KSU_SELINUX_CORE_FUNCTIONS(KSU_DEFINE_SELINUX_FUNCTION)
++KSU_SELINUX_HIDE_FUNCTIONS(KSU_DEFINE_SELINUX_FUNCTION)
++#undef KSU_DEFINE_SELINUX_FUNCTION
++typeof(&selinux_state) ksu_selinux_state_ptr __ro_after_init;
++typeof(&selinux_blob_sizes) ksu_selinux_blob_sizes_ptr __ro_after_init;
++static bool hide_symbols_ready __ro_after_init;
++
++bool ksu_selinux_hide_symbols_ready(void)
++{
++    return hide_symbols_ready;
++}
++
++static int __init resolve_selinux_symbols(const char *const *names, unsigned long *addrs, u32 count)
++{
++    int ret = ksu_lookup_kernel_symbols(names, addrs, count);
++    u32 i;
++
++    if (ret < 0)
++        return ret;
++    for (i = 0; i < count; i++) {
++        if (!addrs[i]) {
++            pr_err("SELinux symbol not found: %s\n", names[i]);
++            ret = -ENOENT;
++        }
++    }
++    return ret < 0 ? ret : 0;
++}
++
++int __init ksu_selinux_symbols_init(void)
++{
++#define KSU_SELINUX_SYMBOL_NAME(name) #name,
++    static const char *const core_names[] = {
++        KSU_SELINUX_CORE_FUNCTIONS(KSU_SELINUX_SYMBOL_NAME)
++        "selinux_state", "selinux_blob_sizes",
++    };
++    static const char *const hide_names[] = {
++        KSU_SELINUX_HIDE_FUNCTIONS(KSU_SELINUX_SYMBOL_NAME)
++    };
++#undef KSU_SELINUX_SYMBOL_NAME
++    unsigned long core_addrs[ARRAY_SIZE(core_names)];
++    unsigned long hide_addrs[ARRAY_SIZE(hide_names)];
++    u32 i = 0;
++    int ret;
++
++    ret = resolve_selinux_symbols(core_names, core_addrs, ARRAY_SIZE(core_names));
++    if (ret) {
++        pr_err("Required SELinux symbols unavailable: %d\n", ret);
++        return ret;
++    }
++#define KSU_ASSIGN_CORE_FUNCTION(name) ksu_##name##_fn = (typeof(ksu_##name##_fn))core_addrs[i++];
++    KSU_SELINUX_CORE_FUNCTIONS(KSU_ASSIGN_CORE_FUNCTION)
++#undef KSU_ASSIGN_CORE_FUNCTION
++    ksu_selinux_state_ptr = (typeof(ksu_selinux_state_ptr))core_addrs[i++];
++    ksu_selinux_blob_sizes_ptr = (typeof(ksu_selinux_blob_sizes_ptr))core_addrs[i++];
++
++    ret = resolve_selinux_symbols(hide_names, hide_addrs, ARRAY_SIZE(hide_names));
++    if (ret) {
++        pr_warn("SELinux Hide disabled: required symbols unavailable (%d)\n", ret);
++        return 0;
++    }
++    i = 0;
++#define KSU_ASSIGN_HIDE_FUNCTION(name) ksu_##name##_fn = (typeof(ksu_##name##_fn))hide_addrs[i++];
++    KSU_SELINUX_HIDE_FUNCTIONS(KSU_ASSIGN_HIDE_FUNCTION)
++#undef KSU_ASSIGN_HIDE_FUNCTION
++    hide_symbols_ready = true;
++    return 0;
++}
++#endif
+diff --git a/kernel/selinux/symbols.h b/kernel/selinux/symbols.h
+new file mode 100644
+index 0000000..3c08451
+--- /dev/null
++++ b/kernel/selinux/symbols.h
+@@ -0,0 +1,235 @@
++#ifndef __KSU_SELINUX_SYMBOLS_H
++#define __KSU_SELINUX_SYMBOLS_H
++
++#include <linux/init.h>
++#include <linux/types.h>
++#include <linux/version.h>
++
++#if defined(MODULE) && defined(CONFIG_X86_64) && \
++    LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
++#define KSU_WSA_SELINUX_SYMBOLS 1
++#else
++#define KSU_WSA_SELINUX_SYMBOLS 0
++#endif
++
++#if KSU_WSA_SELINUX_SYMBOLS
++#include <linux/audit.h>
++#include <linux/capability.h>
++#include <linux/cred.h>
++#include <linux/sched/mm.h>
++#include <linux/slab.h>
++#include "security.h"
++#include "objsec.h"
++#include "avc.h"
++#include "avc_ss.h"
++#include "ss/conditional.h"
++#include "ss/mls.h"
++#include "ss/policydb.h"
++
++#define KSU_SELINUX_CORE_FUNCTIONS(X) \
++    X(__hashtab_insert) \
++    X(avc_ss_reset) \
++    X(avtab_alloc) \
++    X(avtab_destroy) \
++    X(avtab_insert_nonunique) \
++    X(avtab_search_node) \
++    X(avtab_search_node_next) \
++    X(ebitmap_get_bit) \
++    X(ebitmap_set_bit) \
++    X(policydb_destroy) \
++    X(policydb_filenametr_search) \
++    X(policydb_load_isids) \
++    X(policydb_read) \
++    X(policydb_write) \
++    X(selinux_status_update_policyload) \
++    X(selnl_notify_policyload) \
++    X(sidtab_destroy) \
++    X(symtab_insert) \
++    X(symtab_search)
++
++#define KSU_SELINUX_HIDE_FUNCTIONS(X) \
++    X(audit_log_n_untrustedstring) \
++    X(avc_has_perm) \
++    X(cap_capable) \
++    X(cond_compute_av) \
++    X(current_is_single_threaded) \
++    X(ebitmap_cmp) \
++    X(ebitmap_contains) \
++    X(ebitmap_destroy) \
++    X(mls_compute_context_len) \
++    X(mls_context_to_sid) \
++    X(mls_sid_to_context) \
++    X(policydb_context_isvalid) \
++    X(security_bounded_transition) \
++    X(security_validate_transition) \
++    X(sidtab_context_to_sid) \
++    X(sidtab_search_entry) \
++    X(sidtab_sid2str_get) \
++    X(sidtab_sid2str_put)
++
++#define KSU_DECLARE_SELINUX_FUNCTION(name) extern typeof(&name) ksu_##name##_fn;
++KSU_SELINUX_CORE_FUNCTIONS(KSU_DECLARE_SELINUX_FUNCTION)
++KSU_SELINUX_HIDE_FUNCTIONS(KSU_DECLARE_SELINUX_FUNCTION)
++#undef KSU_DECLARE_SELINUX_FUNCTION
++extern typeof(&selinux_state) ksu_selinux_state_ptr;
++extern typeof(&selinux_blob_sizes) ksu_selinux_blob_sizes_ptr;
++
++int __init ksu_selinux_symbols_init(void);
++bool ksu_selinux_hide_symbols_ready(void);
++
++#ifndef KSU_SELINUX_SYMBOLS_IMPL
++#define __hashtab_insert ksu___hashtab_insert_fn
++#define avc_ss_reset ksu_avc_ss_reset_fn
++#define avtab_alloc ksu_avtab_alloc_fn
++#define avtab_destroy ksu_avtab_destroy_fn
++#define avtab_insert_nonunique ksu_avtab_insert_nonunique_fn
++#define avtab_search_node ksu_avtab_search_node_fn
++#define avtab_search_node_next ksu_avtab_search_node_next_fn
++#define ebitmap_get_bit ksu_ebitmap_get_bit_fn
++#define ebitmap_set_bit ksu_ebitmap_set_bit_fn
++#define policydb_destroy ksu_policydb_destroy_fn
++#define policydb_filenametr_search ksu_policydb_filenametr_search_fn
++#define policydb_load_isids ksu_policydb_load_isids_fn
++#define policydb_read ksu_policydb_read_fn
++#define policydb_write ksu_policydb_write_fn
++#define selinux_status_update_policyload ksu_selinux_status_update_policyload_fn
++#define selnl_notify_policyload ksu_selnl_notify_policyload_fn
++#define sidtab_destroy ksu_sidtab_destroy_fn
++#define symtab_insert ksu_symtab_insert_fn
++#define symtab_search ksu_symtab_search_fn
++#define audit_log_n_untrustedstring ksu_audit_log_n_untrustedstring_fn
++#define avc_has_perm ksu_avc_has_perm_fn
++#define cap_capable ksu_cap_capable_fn
++#define cond_compute_av ksu_cond_compute_av_fn
++#define current_is_single_threaded ksu_current_is_single_threaded_fn
++#define ebitmap_cmp ksu_ebitmap_cmp_fn
++#define ebitmap_contains ksu_ebitmap_contains_fn
++#define ebitmap_destroy ksu_ebitmap_destroy_fn
++#define mls_compute_context_len ksu_mls_compute_context_len_fn
++#define mls_context_to_sid ksu_mls_context_to_sid_fn
++#define mls_sid_to_context ksu_mls_sid_to_context_fn
++#define policydb_context_isvalid ksu_policydb_context_isvalid_fn
++#define security_bounded_transition ksu_security_bounded_transition_fn
++#define security_validate_transition ksu_security_validate_transition_fn
++#define sidtab_context_to_sid ksu_sidtab_context_to_sid_fn
++#define sidtab_search_entry ksu_sidtab_search_entry_fn
++#define sidtab_sid2str_get ksu_sidtab_sid2str_get_fn
++#define sidtab_sid2str_put ksu_sidtab_sid2str_put_fn
++#define selinux_state (*ksu_selinux_state_ptr)
++#define selinux_blob_sizes (*ksu_selinux_blob_sizes_ptr)
++
++/* Header inlines were defined before the aliases above; redirect their dependencies too. */
++static inline struct task_security_struct *ksu_resolved_selinux_cred(const struct cred *cred)
++{
++	return cred->security + selinux_blob_sizes.lbs_cred;
++}
++#define selinux_cred ksu_resolved_selinux_cred
++
++static inline struct inode_security_struct *ksu_resolved_selinux_inode(
++						const struct inode *inode)
++{
++	if (unlikely(!inode->i_security))
++		return NULL;
++	return inode->i_security + selinux_blob_sizes.lbs_inode;
++}
++#define selinux_inode ksu_resolved_selinux_inode
++
++static inline struct superblock_security_struct *ksu_resolved_selinux_superblock(
++					const struct super_block *superblock)
++{
++	return superblock->s_security + selinux_blob_sizes.lbs_superblock;
++}
++#define selinux_superblock ksu_resolved_selinux_superblock
++
++static inline u32 ksu_resolved_current_sid(void)
++{
++	const struct task_security_struct *tsec = selinux_cred(current_cred());
++
++	return tsec->sid;
++}
++#define current_sid ksu_resolved_current_sid
++
++static inline int ksu_resolved_hashtab_insert(struct hashtab *h, void *key, void *datum,
++				 struct hashtab_key_params key_params)
++{
++	u32 hvalue;
++	struct hashtab_node *prev, *cur;
++
++	cond_resched();
++
++	if (!h->size || h->nel == HASHTAB_MAX_NODES)
++		return -EINVAL;
++
++	hvalue = key_params.hash(key) & (h->size - 1);
++	prev = NULL;
++	cur = h->htable[hvalue];
++	while (cur) {
++		int cmp = key_params.cmp(key, cur->key);
++
++		if (cmp == 0)
++			return -EEXIST;
++		if (cmp < 0)
++			break;
++		prev = cur;
++		cur = cur->next;
++	}
++
++	return __hashtab_insert(h, prev ? &prev->next : &h->htable[hvalue],
++				key, datum);
++}
++#define hashtab_insert ksu_resolved_hashtab_insert
++
++static inline struct context *ksu_resolved_sidtab_search(struct sidtab *s, u32 sid)
++{
++	struct sidtab_entry *entry = sidtab_search_entry(s, sid);
++
++	return entry ? &entry->context : NULL;
++}
++#define sidtab_search ksu_resolved_sidtab_search
++
++static inline void ksu_resolved_mls_context_destroy(struct context *c)
++{
++	ebitmap_destroy(&c->range.level[0].cat);
++	ebitmap_destroy(&c->range.level[1].cat);
++	mls_context_init(c);
++}
++#define mls_context_destroy ksu_resolved_mls_context_destroy
++
++static inline void ksu_resolved_context_destroy(struct context *c)
++{
++	c->user = c->role = c->type = 0;
++	kfree(c->str);
++	c->str = NULL;
++	c->len = 0;
++	mls_context_destroy(c);
++}
++#define context_destroy ksu_resolved_context_destroy
++
++static inline int ksu_resolved_mls_level_eq(struct mls_level *l1, struct mls_level *l2)
++{
++	return ((l1->sens == l2->sens) &&
++		ebitmap_cmp(&l1->cat, &l2->cat));
++}
++#define mls_level_eq ksu_resolved_mls_level_eq
++
++static inline int ksu_resolved_mls_level_dom(struct mls_level *l1, struct mls_level *l2)
++{
++	return ((l1->sens >= l2->sens) &&
++		ebitmap_contains(&l1->cat, &l2->cat, 0));
++}
++#define mls_level_dom ksu_resolved_mls_level_dom
++
++#endif /* KSU_SELINUX_SYMBOLS_IMPL */
++#else
++static inline int ksu_selinux_symbols_init(void)
++{
++    return 0;
++}
++
++static inline bool ksu_selinux_hide_symbols_ready(void)
++{
++    return true;
++}
++#endif /* KSU_WSA_SELINUX_SYMBOLS */
++
++#endif
+diff --git a/kernel/sulog/event.c b/kernel/sulog/event.c
+index 51d6fa8..2a57dc5 100644
+--- a/kernel/sulog/event.c
++++ b/kernel/sulog/event.c
+@@ -18,6 +18,7 @@
+ #include "infra/event_queue.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "sulog/event.h"
++#include "infra/wsa_symbols.h"
+ 
+ #define KSU_SULOG_MAX_QUEUED 256U
+ #define KSU_SULOG_MAX_PAYLOAD_LEN 2048U
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+index 82ac700..07be088 100644
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -21,6 +21,7 @@
+ #include "sulog/event.h"
+ #include "sulog/fd.h"
+ #include "supercall/supercall.h"
++#include "infra/wsa_symbols.h"
+ 
+ static int do_grant_root(void __user *arg)
+ {
+diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
+index 6db2649..3eebcc5 100644
+--- a/kernel/supercall/supercall.c
++++ b/kernel/supercall/supercall.c
+@@ -16,6 +16,7 @@
+ #include "arch.h"
+ #include "util.h"
+ #include "klog.h" // IWYU pragma: keep
++#include "infra/wsa_symbols.h"
+ 
+ #define KSU_DRIVER_PERMISSION_SU_SESSION (1UL << 0)
+ 
