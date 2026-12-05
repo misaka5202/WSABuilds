@@ -308,10 +308,18 @@ index 7372df0..304fd16 100644
  struct ksu_file_wrapper {
      struct file *orig;
 diff --git a/kernel/infra/su_mount_ns.c b/kernel/infra/su_mount_ns.c
-index 1b1ab1d..f4badc6 100644
+index 1b1ab1d..aa49d66 100644
 --- a/kernel/infra/su_mount_ns.c
 +++ b/kernel/infra/su_mount_ns.c
-@@ -21,8 +21,12 @@
+@@ -10,6 +10,7 @@
+ #include <linux/pid.h>
+ #include <linux/sched/task.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ #include <linux/syscalls.h>
+ #include <linux/task_work.h>
+ #include <linux/version.h>
+@@ -21,8 +22,12 @@
  #include "infra/su_mount_ns.h"
  #include "util.h"
  
@@ -324,6 +332,36 @@ index 1b1ab1d..f4badc6 100644
  
  // global mode , need CAP_SYS_ADMIN and CAP_SYS_CHROOT to perform setns
  static void ksu_mnt_ns_global(void)
+@@ -113,10 +118,28 @@ out:
+     kfree(pwd_buf);
+ }
+ 
++#if KSU_WSA_KERNEL_SYMBOLS
++// ksys_unshare() is not exported by the vendor kernel; call the bridged
++// __x64_sys_unshare() entry with a synthetic pt_regs instead.
++static long ksu_wsa_unshare_mnt_ns(void)
++{
++    struct pt_regs regs;
++
++    memset(&regs, 0, sizeof(regs));
++    regs.di = CLONE_NEWNS;
++    return ksu_wsa_sys_unshare_fn(&regs);
++}
++#else
++static long ksu_wsa_unshare_mnt_ns(void)
++{
++    return ksys_unshare(CLONE_NEWNS);
++}
++#endif
++
+ // individual mode , need CAP_SYS_ADMIN to perform unshare and remount
+ static void ksu_mnt_ns_individual(void)
+ {
+-    long ret = ksys_unshare(CLONE_NEWNS);
++    long ret = ksu_wsa_unshare_mnt_ns();
+     if (ret) {
+         pr_warn("call ksys_unshare failed: %ld\n", ret);
+         return;
 diff --git a/kernel/infra/symbol_resolver.c b/kernel/infra/symbol_resolver.c
 index f957669..fd64970 100644
 --- a/kernel/infra/symbol_resolver.c
