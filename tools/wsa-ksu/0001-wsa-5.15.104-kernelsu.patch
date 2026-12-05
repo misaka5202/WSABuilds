@@ -317,7 +317,7 @@ index 1b1ab1d..f4badc6 100644
  // global mode , need CAP_SYS_ADMIN and CAP_SYS_CHROOT to perform setns
  static void ksu_mnt_ns_global(void)
 diff --git a/kernel/infra/symbol_resolver.c b/kernel/infra/symbol_resolver.c
-index f957669..9b80393 100644
+index f957669..fd64970 100644
 --- a/kernel/infra/symbol_resolver.c
 +++ b/kernel/infra/symbol_resolver.c
 @@ -1,4 +1,5 @@
@@ -361,11 +361,22 @@ index f957669..9b80393 100644
      unsigned long addr = 0;
  #if HAVE_ON_EACH_MATCH_SYMBOL
      if (likely(kallsyms_on_each_match_symbol_fn)) {
-@@ -74,6 +96,26 @@ unsigned long __nocfi find_kernel_symbol_exact(const char *symbol_name)
+@@ -74,6 +96,37 @@ unsigned long __nocfi find_kernel_symbol_exact(const char *symbol_name)
          return 0;
      }
      return addr;
 +#endif
++}
++
++int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *addrs, u32 count)
++{
++    u32 i;
++
++    if (!names || !addrs)
++        return -EINVAL;
++    for (i = 0; i < count; i++)
++        addrs[i] = find_kernel_symbol_exact(names[i]);
++    return 0;
 +}
 +
 +int __nocfi ksu_lookup_symbol_size_offset(unsigned long addr, unsigned long *symbolsize, unsigned long *offset)
@@ -388,7 +399,7 @@ index f957669..9b80393 100644
  }
  
  static inline bool ksu_symbol_has_suffix(const char *name, size_t name_len, const char *suffix, size_t suffix_len)
-@@ -172,9 +214,43 @@ void *ksu_resolve_symbol_for_functable_hook(const char *symbol_name)
+@@ -172,9 +225,43 @@ void *ksu_resolve_symbol_for_functable_hook(const char *symbol_name)
  #endif
  }
  
@@ -434,21 +445,26 @@ index f957669..9b80393 100644
      kallsyms_on_each_symbol_fn = find_kernel_symbol_exact("kallsyms_on_each_symbol");
      if (!kallsyms_on_each_symbol_fn) {
          pr_warn("kallsyms_on_each_symbol not found!\n");
-@@ -186,4 +262,5 @@ void __init ksu_init_symbol_resolver()
+@@ -186,4 +273,5 @@ void __init ksu_init_symbol_resolver()
          pr_warn("kallsyms_on_each_match_symbol not found!\n");
      }
  #endif
 +    return 0;
  }
 diff --git a/kernel/infra/symbol_resolver.h b/kernel/infra/symbol_resolver.h
-index 8ce4ef1..933bc42 100644
+index 8ce4ef1..98cc0b4 100644
 --- a/kernel/infra/symbol_resolver.h
 +++ b/kernel/infra/symbol_resolver.h
-@@ -3,6 +3,7 @@
+@@ -1,8 +1,12 @@
+ #ifndef __KSU_SYMBOL_RESOLVER_H
+ #define __KSU_SYMBOL_RESOLVER_H
  
++#include <linux/types.h>
++
  void *ksu_resolve_symbol_for_functable_hook(const char *symbol_name);
  unsigned long find_kernel_symbol_exact(const char *symbol_name);
 -void ksu_init_symbol_resolver();
++int ksu_lookup_kernel_symbols(const char *const *names, unsigned long *addrs, u32 count);
 +int ksu_lookup_symbol_size_offset(unsigned long addr, unsigned long *symbolsize, unsigned long *offset);
 +int ksu_init_symbol_resolver(void);
  
