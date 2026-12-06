@@ -256,6 +256,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download LKM bundle
         uses: actions/download-artifact@v4
         with:
