@@ -14,6 +14,10 @@ on:
         description: "KernelSU ref (tag / branch / commit)"
         required: true
         default: "v3.3.1"
+      nomount_ref:
+        description: "NoMount (metamodule) tag to build the LKM from"
+        required: true
+        default: "v2.3.1"
       kernel_tag:
         description: "WSA-Linux-Kernel branch version (WSA 2407 = 5.15.104.4)"
         required: true
@@ -175,6 +179,30 @@ jobs:
           path: ${{ github.workspace }}/WSA-Linux-Kernel
           key: wsa-kernel-${{ inputs.kernel_tag }}-${{ steps.locate.outputs.kernel_sha }}-clang12
 
+      - name: Fetch NoMount source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ inputs.nomount_ref }}" \
+            https://github.com/maxsteeel/nomount nomount-src
+          ln -sfn ../../nomount-src/kernel/src WSA-Linux-Kernel/fs/nomount
+          grep -q 'CONFIG_NOMOUNT' WSA-Linux-Kernel/fs/Makefile || \
+            echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> WSA-Linux-Kernel/fs/Makefile
+          grep -q 'fs/nomount/Kconfig' WSA-Linux-Kernel/fs/Kconfig || \
+            sed -i '/^endmenu/i source "fs/nomount/Kconfig"' WSA-Linux-Kernel/fs/Kconfig
+
+      - name: Build nomount.ko
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang12/bin:$PATH"
+          CONFIG_NOMOUNT=m make -C WSA-Linux-Kernel M="$PWD/WSA-Linux-Kernel/fs/nomount" \
+            ARCH=x86_64 LLVM=1 LLVM_IAS=1 modules
+          module=WSA-Linux-Kernel/fs/nomount/nomount.ko
+          test -s "$module"
+          cp "$module" nomount.ko
+          vermagic=$(modinfo -F vermagic nomount.ko)
+          echo "nomount vermagic: $vermagic"
+          echo "$vermagic" | grep -q '^5\.15\.104-windows-subsystem-for-android'
+
       - name: Build module with symbol verification
         run: |
           set -euo pipefail
@@ -197,8 +225,10 @@ jobs:
           set -euo pipefail
           export PATH="$PWD/clang12/bin:$PATH"
           initrd=$(find upstream -name initrd.img -path '*Tools*' -print -quit)
-          cp ksu/kernel/kernelsu.ko tools/wsa-ksu/initrdLoader/kernel.ko
-          bash tools/wsa-ksu/initrdLoader/initrdLoader.sh "$initrd"
+          cp ksu/kernel/kernelsu.ko tools/wsa-ksu/initrdLoader/kernelsu.ko
+          cp nomount.ko tools/wsa-ksu/initrdLoader/nomount.ko
+          bash tools/wsa-ksu/initrdLoader/initrdLoader.sh "$initrd" \
+            tools/wsa-ksu/initrdLoader/kernelsu.ko tools/wsa-ksu/initrdLoader/nomount.ko
           ls -l tools/wsa-ksu/initrdLoader/initrd-wsa-ksu.img
 
       - name: Collect LKM bundle
@@ -206,6 +236,7 @@ jobs:
           set -euo pipefail
           mkdir -p out
           cp ksu/kernel/kernelsu.ko out/
+          cp nomount.ko out/
           cp tools/wsa-ksu/initrdLoader/initrd-wsa-ksu.img out/
           echo "${{ inputs.ksu_ref }}" > out/KSU_VERSION
           sha256sum out/* > out/SHA256SUMS.txt
@@ -250,6 +281,18 @@ jobs:
           chmod +x 7zz-bin/7zz
           rm -f 7z.tar.xz
 
+      - name: Fetch NoMount metamodule
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset=$(gh api "repos/maxsteeel/nomount/releases/tags/${{ inputs.nomount_ref }}" \
+            --jq '.assets[] | select(.name | test("NoMount-.*\.zip$")) | .name' | head -n 1)
+          [ -n "$asset" ] || { echo "::error::NoMount release asset not found"; exit 1; }
+          curl -fL --retry 5 --retry-delay 5 -o nomount-mm.zip \
+            "https://github.com/maxsteeel/nomount/releases/download/${{ inputs.nomount_ref }}/$asset"
+          python3 -c "import zipfile,sys; print('metamodule entries:', len(zipfile.ZipFile('nomount-mm.zip').namelist()))"
+
       - name: Cache upstream archive
         id: wsa-cache
         uses: actions/cache@v4
@@ -280,8 +323,11 @@ jobs:
           echo "kernel in package: $sha_pkg"
           echo "kernel in module job: $sha_expected"
           [ "$sha_pkg" = "$sha_expected" ] || { echo "::error::package kernel differs from build kernel"; exit 1; }
-          cp lkm/kernelsu.ko "$(dirname "$kernel")/kernelsu.ko"
+          tools_dir=$(dirname "$kernel")
+          cp lkm/kernelsu.ko "$tools_dir/kernelsu.ko"
+          cp lkm/nomount.ko "$tools_dir/nomount.ko"
           cp lkm/initrd-wsa-ksu.img "$initrd"
+          python3 tools/wsa-ksu/inject_lkm.py nomount-mm.zip lkm/nomount.ko "lkm/nomount-wsa-5.15.104-x86_64.ko" "$tools_dir/nomount-metamodule.zip"
           echo "initrd sha256: $(sha256sum "$initrd" | awk '{print $1}')"
 
       - name: Repack 7z

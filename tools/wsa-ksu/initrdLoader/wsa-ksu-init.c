@@ -59,6 +59,8 @@ __attribute__((used, noreturn)) void loader_main(long *stack)
     long argc = stack[0];
     char **argv = (char **)(stack + 1);
     char **envp = argv + argc + 1;
+    static const char *const modules[] = { "/kernelsu.ko", "/nomount.ko" };
+    unsigned long i;
     long logfd, modulefd, result;
 
     if (raw(39, 0, 0, 0) != 1) {
@@ -74,14 +76,18 @@ __attribute__((used, noreturn)) void loader_main(long *stack)
         logfd = 2;
     status(logfd, "PID", 1);
 
-    modulefd = raw(2, (long)"/kernelsu.ko", 0x80000, 0);
-    if (modulefd < 0) {
-        status(logfd, "open module result", modulefd);
-    } else {
+    /* Load every module shipped in this ramdisk, in order. */
+    for (i = 0; i < sizeof(modules) / sizeof(modules[0]); ++i) {
+        modulefd = raw(2, (long)modules[i], 0x80000, 0);
+        if (modulefd < 0) {
+            status(logfd, modules[i], modulefd);
+            continue;
+        }
         /* No ignored CRC/signature checks and no shell-root override. */
         result = raw(313, modulefd, (long)"", 0);
-        status(logfd, "finit_module result", result);
+        status(logfd, modules[i], result);
         raw(3, modulefd, 0, 0);
+        raw(87, (long)modules[i], 0, 0);
     }
 
     /* Restore the exact original pathname before mini_init can re-exec it. */
@@ -90,7 +96,6 @@ __attribute__((used, noreturn)) void loader_main(long *stack)
     if (logfd != 2)
         raw(3, logfd, 0, 0);
     raw(87, (long)"/ksu-kmsg", 0, 0);
-    raw(87, (long)"/kernelsu.ko", 0, 0);
     raw(59, (long)(result < 0 ? "/init.wsa" : "/init"), (long)argv, (long)envp);
 
     /* PID 1 must never exit if the original init unexpectedly cannot run. */

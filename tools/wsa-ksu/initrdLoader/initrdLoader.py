@@ -56,7 +56,7 @@ def check_elf(data, kind):
         types = [struct.unpack_from('<I', data, offset + i * size)[0] for i in range(count)]
         require(1 in types and 2 not in types and 3 not in types, 'Loader must be static')
 
-def build(original, loader_path, module_path, output):
+def build(original, loader_path, output, *module_paths):
     original = Path(original)
     initrd_path = original / 'Tools/initrd.img' if original.is_dir() else original
     source = initrd_path.read_bytes()
@@ -64,12 +64,15 @@ def build(original, loader_path, module_path, output):
     require([e[0] for e in entries] == ['init', 'TRAILER!!!'], 'Unexpected original entries')
     init = entries[0][2]
     require(len(init) == 2041720 and entries[0][1] == 0o100777, 'Unexpected original init')
+    require(module_paths, 'At least one module is required')
     loader = Path(loader_path).read_bytes()
-    module = Path(module_path).read_bytes()
     check_elf(loader, 2)
-    check_elf(module, 1)
-    expected = [('init', 0o100750, loader), ('init.wsa', 0o100777, init),
-                ('kernelsu.ko', 0o100600, module), ('TRAILER!!!', 0, b'')]
+    expected = [('init', 0o100750, loader), ('init.wsa', 0o100777, init)]
+    for module_path in module_paths:
+        module = Path(module_path).read_bytes()
+        check_elf(module, 1)
+        expected.append((Path(module_path).name, 0o100600, module))
+    expected.append(('TRAILER!!!', 0, b''))
     packed = pack(expected)
     require(unpack(packed) == expected, 'Archive round-trip failed')
     # Exclusive creation keeps previous results and source images intact.
@@ -79,8 +82,8 @@ def build(original, loader_path, module_path, output):
     print(f'Output: {output}\nBytes: {len(packed)}\nSHA256: {digest(packed)}')
 
 if __name__ == '__main__':
-    if len(sys.argv) != 5:
-        sys.exit('Usage: initrdLoader.py INITRD_IMG_OR_WSA_DIR LOADER MODULE OUTPUT')
+    if len(sys.argv) < 5:
+        sys.exit('Usage: initrdLoader.py INITRD_IMG_OR_WSA_DIR LOADER OUTPUT MODULE [MODULE...]')
     try:
         build(*sys.argv[1:])
     except (OSError, ValueError, struct.error) as error:
